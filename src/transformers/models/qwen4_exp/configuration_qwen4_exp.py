@@ -74,6 +74,11 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
         Number of consecutive token keys averaged into one QSA index block.
     output_gate_type (`str`, *optional*):
         Activation used by the output gate of linear attention. If unset, `hidden_act` is used.
+    qsa_query_chunk_size (`int`, *optional*):
+        Without a cache, score and select QSA indexer blocks for this many queries at a time and compute the sparse
+        attention by gathering the selected keys, instead of materializing `[seq, seq / compress_ratio]` indexer scores
+        and a `[seq, seq]` attention mask. Same selection and attention as the default path, with memory linear in the
+        sequence length, for long-context prefill, evaluation and backward passes. `None` keeps the default path.
     """
 
     model_type = "qwen4_exp_text"
@@ -157,6 +162,7 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
     indexer_compress_ratio: int | None = None
     norm_topk_prob: bool = True
     output_gate_type: str | None = None
+    qsa_query_chunk_size: int | None = None
 
     def __post_init__(self, **kwargs):
         self.ple_layer_ids = [] if self.ple_layer_ids is None else sorted(set(self.ple_layer_ids))

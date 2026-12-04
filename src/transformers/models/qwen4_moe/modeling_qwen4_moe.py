@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from torch import nn
 
 from ... import initialization as init
@@ -1289,6 +1290,37 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         return q_rotated
 
 
+def select_compression_indices_chunked(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    chunk_size: int,
+) -> torch.Tensor:
+    """
+    `select_compression_indices` over query chunks for an uncached, unpacked 2D mask of shape `(batch, seq + 1)`.
+    Scores for `chunk_size` queries at a time instead of the whole `(batch, seq, seq / group_size)` score tensor.
+    The selection is not differentiable, so no autograd graph is kept.
+
+    Returns int32 KV indices of shape `(batch, seq, budget + group_size - 1)`, -1 for unused slots.
+    """
+    seq_length = q.shape[1]
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    with torch.no_grad():
+        k_t = k.float().transpose(-1, -2).unsqueeze(1)
+        selected = []
+        for start in range(0, seq_length, chunk_size):
+            end = min(start + chunk_size, seq_length)
+            scores = torch.matmul(q[:, start:end].float(), k_t).relu_().sum(dim=-2) * scale
+            # The last `end - start + 1` cumulative counts belong to this chunk; ranks resolve within the prefix.
+            counts = attention_mask[:, : end + 1].contiguous()
+            indices = select_compression_indices(scores, counts, budget, group_size=group_size)
+            selected.append(indices.to(torch.int32))
+            del scores
+    return torch.cat(selected, dim=1)
+
+
 class Qwen4MoeTextQSAIndexer(nn.Module):
     """Select QSA token indices from compressed key blocks."""
 
@@ -1315,6 +1347,7 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        query_chunk_size: int | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         batch_size, seq_length, _ = hidden_states.shape
@@ -1350,6 +1383,11 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
+            )
+
+        if query_chunk_size is not None:
+            return select_compression_indices_chunked(
+                q, k, attention_mask, self.token_budget, group_size=group_size, chunk_size=query_chunk_size
             )
 
         # Score groups of tokens
@@ -1394,6 +1432,150 @@ def eager_attention_forward(
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
+
+
+# Query rows per gathered sparse-attention chunk: keeps the gathered keys and values at
+# rows * (budget + compress_ratio - 1) * kv_heads * head_dim elements each.
+QSA_GATHER_ROWS = 256
+
+
+def _qsa_gather_chunk(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, scaling: float
+) -> torch.Tensor:
+    batch_size, num_heads, rows, head_dim = query.shape
+    num_kv_heads = key.shape[1]
+    groups = num_heads // num_kv_heads
+
+    valid = indices >= 0
+    batch_index = torch.arange(batch_size, device=query.device)[:, None, None]
+    flat = indices.clamp_min(0).long()
+    key_sel = key.transpose(1, 2)[batch_index, flat]  # (batch, rows, selected, kv_heads, head_dim)
+    value_sel = value.transpose(1, 2)[batch_index, flat]
+
+    query = query.view(batch_size, num_kv_heads, groups, rows, head_dim).to(key.dtype)
+    scores = torch.einsum("bkgrd,brskd->bkgrs", query, key_sel) * scaling
+    # Queries with no selectable position (padding) get a zero output, as the dense SDPA path gives
+    empty = ~valid.any(dim=-1)[:, None, None, :, None]
+    scores = scores.masked_fill(~valid[:, None, None], float("-inf")).masked_fill(empty, 0.0)
+    probs = scores.softmax(dim=-1).masked_fill(empty, 0.0)
+    out = torch.einsum("bkgrs,brskd->brkgd", probs, value_sel)
+    return out.reshape(batch_size, rows, num_heads, head_dim)
+
+
+def qsa_gather_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, indices: torch.Tensor, scaling: float
+) -> torch.Tensor:
+    """
+    Sparse attention over the indexer-selected KV positions, gathered per query: the same softmax over the same keys
+    as the masked dense path, in `QSA_GATHER_ROWS`-query chunks. Works with any padding. With autograd enabled each
+    chunk is recomputed in backward, so only its inputs are kept.
+
+    Keys and values are cast to fp32 once: scores, softmax and the value sum run in fp32 like the fused SDPA kernels,
+    and the gradients scattered back from every chunk accumulate in fp32.
+
+    `query` is `(batch, heads, seq, head_dim)`, `key`/`value` `(batch, kv_heads, kv_len, head_dim)`, `indices`
+    `(batch, seq, selected)` with -1 for unused slots. Returns `(batch, seq, heads, head_dim)`.
+    """
+    key_f, value_f = key.float(), value.float()
+    outputs = []
+    for start in range(0, query.shape[2], QSA_GATHER_ROWS):
+        end = min(start + QSA_GATHER_ROWS, query.shape[2])
+        args = (query[:, :, start:end], key_f, value_f, indices[:, start:end], scaling)
+        if torch.is_grad_enabled():
+            outputs.append(torch.utils.checkpoint.checkpoint(_qsa_gather_chunk, *args, use_reentrant=False))
+        else:
+            outputs.append(_qsa_gather_chunk(*args))
+    return torch.cat(outputs, dim=1).to(value.dtype)
+
+
+# FlexAttention sparse block size, and the compiled kernel (dynamic shapes: one compile for every sequence length)
+QSA_FLEX_BLOCK = 128
+_qsa_flex_compiled = None
+
+
+def _qsa_selection_bitmap(indices: torch.Tensor, budget: int, group_size: int, padded_length: int) -> torch.Tensor:
+    """
+    `(batch, padded_length, padded_length / group_size / 8)` uint8 bitmap of the compressed groups each query
+    selected, from the first `budget` (group-expanded) KV indices. Bytes rather than wider words: the compiled
+    `mask_mod` only shifts small integers.
+    """
+    batch_size, seq_length, _ = indices.shape
+    num_bytes = padded_length // group_size // 8
+    bitmap = torch.zeros(batch_size, padded_length, num_bytes, dtype=torch.uint8, device=indices.device)
+    shifts = torch.arange(8, dtype=torch.uint8, device=indices.device)
+    for start in range(0, seq_length, 4096):
+        end = min(start + 4096, seq_length)
+        groups = indices[:, start:end, :budget].long()
+        # Unused (-1) slots land in a spare column that is dropped, so they never clear a selected group
+        bits = torch.zeros(batch_size, end - start, num_bytes * 8 + 1, dtype=torch.bool, device=indices.device)
+        bits.scatter_(2, torch.where(groups >= 0, groups // group_size, num_bytes * 8), True)
+        bits = bits[..., : num_bytes * 8].view(batch_size, end - start, num_bytes, 8).to(torch.uint8)
+        bitmap[:, start:end] = (bits << shifts).sum(dim=-1, dtype=torch.uint8)
+    return bitmap
+
+
+def qsa_flex_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indices: torch.Tensor,
+    scaling: float,
+    budget: int,
+    group_size: int,
+) -> torch.Tensor:
+    """
+    Sparse attention over the indexer-selected KV positions with FlexAttention, for unpadded sequences (KV index ==
+    token position, so selected groups are `group_size`-aligned and the unfinished tail of query `q` is
+    `[(q + 1) // group_size * group_size, q]`). The mask is a per-query bitmap of selected groups; KV blocks that no
+    query of a query block selected are skipped. Forward and backward never materialize a `[seq, seq]` tensor.
+
+    Shapes as in `qsa_gather_attention`. Returns `(batch, seq, heads, head_dim)`.
+    """
+    from torch.nn.attention.flex_attention import BlockMask, flex_attention
+
+    global _qsa_flex_compiled
+    if _qsa_flex_compiled is None:
+        _qsa_flex_compiled = torch.compile(flex_attention, dynamic=True)
+
+    batch_size, _, seq_length, head_dim = query.shape
+    block = QSA_FLEX_BLOCK
+    num_blocks = (seq_length + block - 1) // block
+    with torch.no_grad():
+        bitmap = _qsa_selection_bitmap(indices, budget, group_size, num_blocks * block)
+        # Groups selected by any query of each query block -> KV blocks that block attends to (plus the diagonal)
+        per_block = bitmap.view(batch_size, num_blocks, block, -1)
+        union = per_block[:, :, 0].clone()
+        for row in range(1, block):
+            union |= per_block[:, :, row]
+        shifts = torch.arange(8, dtype=torch.uint8, device=query.device)
+        group_bits = ((union[..., None] >> shifts) & 1).bool()
+        kv_used = group_bits.view(batch_size, num_blocks, num_blocks, block // group_size).any(dim=-1)
+        causal = torch.ones(num_blocks, num_blocks, dtype=torch.bool, device=query.device).tril()
+        active = (kv_used | torch.eye(num_blocks, dtype=torch.bool, device=query.device)) & causal
+        kv_num_blocks = active.sum(dim=-1, dtype=torch.int32)[:, None]
+        kv_indices = torch.argsort(~active, dim=-1, stable=True).to(torch.int32)[:, None]
+
+    def mask_mod(b, h, q, kv):
+        group = kv // group_size
+        selected = (bitmap[b, q, group // 8].to(torch.int32) >> (group % 8)) & 1
+        tail = (kv >= (q + 1) // group_size * group_size) & (kv <= q)
+        return (selected == 1) | tail
+
+    block_mask = BlockMask.from_kv_blocks(
+        kv_num_blocks, kv_indices, BLOCK_SIZE=block, mask_mod=mask_mod, seq_lengths=(seq_length, seq_length)
+    )
+    kernel_options = None
+    props = torch.cuda.get_device_properties(query.device) if query.is_cuda else None
+    if props is not None and head_dim > 128 and props.shared_memory_per_block_optin < 128 * 1024:
+        # e.g. sm_120 (99 KiB per block): the default tiles for head_dim 256 do not fit
+        kernel_options = {
+            "BLOCK_M": 64, "BLOCK_N": 32, "num_stages": 1,
+            "BLOCK_M1": 32, "BLOCK_N1": 32, "BLOCK_M2": 32, "BLOCK_N2": 32,
+        }  # fmt: skip
+    out = _qsa_flex_compiled(
+        query, key, value, block_mask=block_mask, scale=scaling, enable_gqa=True, kernel_options=kernel_options
+    )
+    return out.transpose(1, 2)
 
 
 class Qwen4MoeTextAttention(nn.Module):
@@ -1451,36 +1633,63 @@ class Qwen4MoeTextAttention(nn.Module):
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
+        # Chunked path: uncached and unpacked (2D cumulative-count mask covering exactly this sequence)
+        chunk_size = self.config.qsa_query_chunk_size
+        chunked = (
+            chunk_size is not None
+            and cache is None
+            and attention_mask is not None
+            and attention_mask.ndim == 2
+            and attention_mask.shape[-1] == input_shape[-1] + 1
+        )
+
         topk_indices = self.indexer(
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             cache=cache,
+            query_chunk_size=chunk_size if chunked else None,
             **kwargs,
         )
 
-        attention_mask = build_attention_mask_from_topk(
-            self.config,
-            topk_indices=topk_indices,
-            query_states=query_states,
-            kv_length=key_states.shape[-2],
-        )
+        if chunked:
+            # Unpadded sequences (cumulative counts grow by one per token) take FlexAttention, padded ones the gather
+            if bool((attention_mask.diff(dim=-1) == 1).all()):
+                attn_output = qsa_flex_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    topk_indices,
+                    self.scaling,
+                    budget=self.indexer.token_budget,
+                    group_size=self.indexer.compress_ratio,
+                )
+            else:
+                attn_output = qsa_gather_attention(query_states, key_states, value_states, topk_indices, self.scaling)
+            attn_weights = None
+        else:
+            attention_mask = build_attention_mask_from_topk(
+                self.config,
+                topk_indices=topk_indices,
+                query_states=query_states,
+                kv_length=key_states.shape[-2],
+            )
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
 
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            indices=topk_indices,
-            **kwargs,
-        )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                indices=topk_indices,
+                **kwargs,
+            )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = attn_output * torch.sigmoid(gate)
